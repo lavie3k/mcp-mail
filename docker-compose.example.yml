@@ -1,0 +1,60 @@
+# Example configuration for mcp-mail. Copy to docker-compose.yml and fill in
+# your own credentials - docker-compose.yml is git-ignored and never committed.
+#
+# Each account is one IMAP inbox plus the addresses that reach it:
+#   - IMAP_ADDR/USER/PASS: the mailbox to read.
+#   - ALIAS_LOCAL/ALIAS_DOMAIN: plus-address minting (local+<tag>@domain).
+#   - KNOWN_ADDRESSES: comma-separated addresses that already forward into
+#     the inbox (platform aliases created in a portal, etc).
+#
+# Platforms with built-in alias support: Bugcrowd (<handle>@bugcrowdninja.com,
+# mintable), Intigriti (<username>@intigriti.me, wildcards mintable), YesWeHack
+# (portal-generated <username>-ywh-<hex>@yeswehack.ninja, record-only) and
+# HackerOne (<handle>@wearehackerone.com, mintable).
+
+services:
+  mcp-mail:
+    build: .
+    image: mcp-mail:local
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8090:8090"
+    volumes:
+      - ./data:/data
+    environment:
+      MAIL_MCP_ADDR: ":8090"
+      MAIL_MCP_TOKEN: "CHANGE_ME_long_random_bearer_token"
+      MAIL_ACCOUNTS: "bugcrowd,intigriti,yeswehack,hackerone"
+
+      MAIL_ACCOUNT_BUGCROWD_PLATFORM: "Bugcrowd"
+      MAIL_ACCOUNT_BUGCROWD_IMAP_ADDR: "imap.gmail.com:993"
+      MAIL_ACCOUNT_BUGCROWD_IMAP_USER: "your.gmail.user"
+      MAIL_ACCOUNT_BUGCROWD_IMAP_PASS: "your_gmail_app_password"
+      MAIL_ACCOUNT_BUGCROWD_ALIAS_LOCAL: "yourhandle"
+      MAIL_ACCOUNT_BUGCROWD_ALIAS_DOMAIN: "bugcrowdninja.com"
+      MAIL_ACCOUNT_BUGCROWD_KNOWN_ADDRESSES: "yourhandle@bugcrowdninja.com"
+
+      MAIL_ACCOUNT_INTIGRITI_PLATFORM: "Intigriti"
+      MAIL_ACCOUNT_INTIGRITI_IMAP_ADDR: "imap.gmail.com:993"
+      MAIL_ACCOUNT_INTIGRITI_IMAP_USER: "your.gmail.user"
+      MAIL_ACCOUNT_INTIGRITI_IMAP_PASS: "your_gmail_app_password"
+      MAIL_ACCOUNT_INTIGRITI_ALIAS_LOCAL: "your.intigriti.username"
+      MAIL_ACCOUNT_INTIGRITI_ALIAS_DOMAIN: "intigriti.me"
+      MAIL_ACCOUNT_INTIGRITI_KNOWN_ADDRESSES: "your.intigriti.username@intigriti.me"
+
+      MAIL_ACCOUNT_YESWEHACK_PLATFORM: "YesWeHack"
+      MAIL_ACCOUNT_YESWEHACK_USAGE: "YesWeHack: aliases are created in the researcher portal (yourusername-ywh-<hex>@yeswehack.ninja) and forward into the your.gmail.user inbox; record each new one with mail_add address=<alias>, then read the OTP with mail_otp to=yourusername-ywh-<hex part>."
+      MAIL_ACCOUNT_YESWEHACK_IMAP_ADDR: "imap.gmail.com:993"
+      MAIL_ACCOUNT_YESWEHACK_IMAP_USER: "your.gmail.user"
+      MAIL_ACCOUNT_YESWEHACK_IMAP_PASS: "your_gmail_app_password"
+      # YesWeHack aliases are created in the platform portal; list the ones you
+      # use, or record new ones with mail_add's `address` argument.
+      MAIL_ACCOUNT_YESWEHACK_KNOWN_ADDRESSES: "yourusername-ywh-xxxxxxxxxxxxxxxx@yeswehack.ninja"
+
+      MAIL_ACCOUNT_HACKERONE_PLATFORM: "HackerOne"
+      MAIL_ACCOUNT_HACKERONE_IMAP_ADDR: "imap.gmail.com:993"
+      MAIL_ACCOUNT_HACKERONE_IMAP_USER: "your.other.gmail.user"
+      MAIL_ACCOUNT_HACKERONE_IMAP_PASS: "your_gmail_app_password"
+      MAIL_ACCOUNT_HACKERONE_ALIAS_LOCAL: "yourhandle"
+      MAIL_ACCOUNT_HACKERONE_ALIAS_DOMAIN: "wearehackerone.com"
+      MAIL_ACCOUNT_HACKERONE_KNOWN_ADDRESSES: "yourhandle@wearehackerone.com"

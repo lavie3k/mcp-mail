@@ -1,0 +1,6 @@
+# Real credentials - never commit; use docker-compose.example.yml as template
+docker-compose.yml
+data/
+# Rust build artifacts
+target/
+.cargo-home/
