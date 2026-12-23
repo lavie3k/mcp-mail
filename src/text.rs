@@ -36,7 +36,10 @@ pub fn flatten(s: &str) -> String {
 
 /// The first 4-to-8 digit run in the text, "" when absent.
 pub fn one_time_code(s: &str) -> String {
-    CODE_RE.find(s).map(|m| m.as_str().to_string()).unwrap_or_default()
+    CODE_RE
+        .find(s)
+        .map(|m| m.as_str().to_string())
+        .unwrap_or_default()
 }
 
 /// Unique http(s) URLs found in the text, trailing punctuation trimmed.

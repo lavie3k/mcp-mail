@@ -1,12 +1,6 @@
-mod aliases;
-mod config;
-mod imapc;
-mod mcp;
-mod text;
-mod tools;
-mod usage;
-
 use std::sync::Arc;
+
+use mcp_mail::{aliases, config, mcp};
 
 #[tokio::main]
 async fn main() {

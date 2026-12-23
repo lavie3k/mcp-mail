@@ -23,6 +23,9 @@ strings, HTTP statuses) — existing clients (ARTEX) need no changes.
 
 The `to` filter matches both the original recipient (`To:`) and the final
 one (`Delivered-To:`), so mail forwarded from platform aliases still matches.
+`mail_wait` / `mail_otp` also watch the account's spam mailbox — auto-detected
+via the `\Junk` LIST flag so localized Gmail folder names still work; a match
+found there is returned with a `mailbox` field.
 
 ## Which email to use (platform guide)
 
@@ -55,6 +58,7 @@ address → registration mapping readable and reproducible.
 | `MAIL_ACCOUNT_<NAME>_ALIAS_LOCAL` / `_ALIAS_DOMAIN` | Sequential minting, `local+<n>@domain`; omit for portal-only platforms |
 | `MAIL_ACCOUNT_<NAME>_PLATFORM` | Platform label shown in the guide |
 | `MAIL_ACCOUNT_<NAME>_USAGE` | Optional text overriding the generated guide line |
+| `MAIL_ACCOUNT_<NAME>_SPAM_MAILBOX` | Fallback watched by `mail_wait`/`mail_otp`. Unset = auto-detect via the `\Junk` LIST flag (survives localized folder names, e.g. Gmail in Vietnamese); `-` disables |
 
 With no `MAIL_ACCOUNTS`, one account named `default` is built from the
 unsuffixed variables. With one account the `account` argument is optional;
@@ -89,12 +93,30 @@ HTTP Basic works too). Shows:
   paginated (50 per page), auto-refresh 3 s, events kept **2 days**,
 - alias counts and minting capability per account.
 
-`docker logs` mirrors every call:
+Every call is also appended to `./data/logs/usage-YYYYMMDD.jsonl` (one JSON
+object per line, same 2-day retention), so history survives container
+recreation — `docker logs` cannot. `docker logs` mirrors every call live:
 
 ```
 mcp-mail: 2026/12/23 11:04:41 call tools/call mail_status account=bugcrowd ok 975ms
 mcp-mail: 2026/12/23 11:04:43 call tools/call mail_read account=bugcrowd err 417ms uid=999999 error="message uid 999999 not found"
 ```
+
+## Health, tests and CI
+
+`GET /healthz` answers `200` without a token — the compose file wires it
+into a Docker `healthcheck`, so a hung server is reported (and restarted
+with `restart: unless-stopped` after 3 consecutive failures).
+
+```sh
+cargo test            # unit + wire-contract integration tests
+cargo clippy --all-targets -- -D warnings
+cargo fmt --all -- --check
+```
+
+CI (`.github/workflows/ci.yml`) runs on every push: rustfmt, clippy with
+`-D warnings`, the test suite, a full Docker image build and gitleaks over
+the whole history.
 
 ## Implementation notes
 

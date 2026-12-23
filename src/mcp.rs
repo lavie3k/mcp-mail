@@ -33,10 +33,13 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(cfg: Config, store: AliasStore) -> AppState {
+        // Usage history is persisted under <data_dir>/logs so it survives
+        // container recreation (docker logs do not).
+        let usage = Arc::new(UsageLog::new(format!("{}/logs", cfg.data_dir)));
         AppState {
             cfg: Arc::new(cfg),
             store: Arc::new(store),
-            usage: Arc::new(UsageLog::new()),
+            usage,
             sessions: Mutex::new(HashMap::new()),
         }
     }
@@ -51,20 +54,29 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/", get(dashboard))
         .route("/ui/events", get(ui_events))
         .route("/ui/login", get(ui_login_get).post(ui_login_post))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            auth_mw,
-        ))
+        .route("/healthz", get(healthz))
+        .layer(middleware::from_fn_with_state(state.clone(), auth_mw))
         .with_state(state)
 }
 
-/// Drops stale sessions periodically.
+/// Drops stale sessions and expired usage log files periodically.
 pub async fn janitor(state: Arc<AppState>) {
+    state.usage.prune_files();
     loop {
         tokio::time::sleep(Duration::from_secs(3600)).await;
+        state.usage.prune_files();
         let mut sessions = state.sessions.lock().unwrap();
         sessions.retain(|_, t| t.elapsed() < SESSION_TTL);
     }
+}
+
+/// Unauthenticated liveness probe: Docker HEALTHCHECK and load balancers
+/// must not need the token. Reveals only that the server is up.
+async fn healthz() -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .body(Body::empty())
+        .unwrap()
 }
 
 // ---------------------------------------------------------------------------
@@ -220,14 +232,16 @@ async fn auth_mw(
         .to_string();
     let ip = addr.ip().to_string();
 
-    if path == "/ui/login" {
+    if path == "/ui/login" || path == "/healthz" {
         return next.run(req).await;
     }
     let ok = if is_ui_path(&path) {
-        basic_auth_ok(&auth, &st.cfg.token)
-            || ui_cookie_ok(req.headers(), &st.cfg.token)
+        basic_auth_ok(&auth, &st.cfg.token) || ui_cookie_ok(req.headers(), &st.cfg.token)
     } else {
-        ct_eq(auth.as_bytes(), format!("Bearer {}", st.cfg.token).as_bytes())
+        ct_eq(
+            auth.as_bytes(),
+            format!("Bearer {}", st.cfg.token).as_bytes(),
+        )
     };
     if !ok {
         st.usage.record(LogEvent {
@@ -256,8 +270,10 @@ async fn auth_mw(
             return resp;
         }
         let mut resp = plain_response(StatusCode::UNAUTHORIZED, "Unauthorized");
-        resp.headers_mut()
-            .insert("WWW-Authenticate", HeaderValue::from_static("Bearer realm=\"mail\""));
+        resp.headers_mut().insert(
+            "WWW-Authenticate",
+            HeaderValue::from_static("Bearer realm=\"mail\""),
+        );
         return resp;
     }
     next.run(req).await
@@ -319,8 +335,12 @@ async fn handle_post(
             for it in items {
                 match handle_single(&st, &headers, it, &ip).await {
                     SingleOut::Json(v) => out.push(
-                        serde_json::value::RawValue::from_string(String::from_utf8(v).unwrap_or_default())
-                            .unwrap_or_else(|_| serde_json::value::RawValue::from_string("null".into()).unwrap()),
+                        serde_json::value::RawValue::from_string(
+                            String::from_utf8(v).unwrap_or_default(),
+                        )
+                        .unwrap_or_else(|_| {
+                            serde_json::value::RawValue::from_string("null".into()).unwrap()
+                        }),
                     ),
                     SingleOut::Notification => {}
                     SingleOut::Early(resp) => return resp,
@@ -346,7 +366,20 @@ async fn handle_post(
     }
 }
 
-fn log_rpc(st: &AppState, ip: &str, method: &str, tool: &str, account: &str, started: Instant, ok: bool, status: u16, error: String, detail: String) {
+// One flat record; grouping the fields would churn every call site.
+#[allow(clippy::too_many_arguments)]
+fn log_rpc(
+    st: &AppState,
+    ip: &str,
+    method: &str,
+    tool: &str,
+    account: &str,
+    started: Instant,
+    ok: bool,
+    status: u16,
+    error: String,
+    detail: String,
+) {
     st.usage.record(LogEvent {
         ts: chrono::Utc::now(),
         kind: if tool.is_empty() { "rpc" } else { "call" },
@@ -362,11 +395,20 @@ fn log_rpc(st: &AppState, ip: &str, method: &str, tool: &str, account: &str, sta
     });
 }
 
-async fn handle_single(st: &Arc<AppState>, headers: &axum::http::HeaderMap, req: Value, ip: &str) -> SingleOut {
+async fn handle_single(
+    st: &Arc<AppState>,
+    headers: &axum::http::HeaderMap,
+    req: Value,
+    ip: &str,
+) -> SingleOut {
     let started = Instant::now();
     let id = req.get("id").cloned();
     let has_id = matches!(&id, Some(v) if !v.is_null());
-    let method = req.get("method").and_then(Value::as_str).unwrap_or("").to_string();
+    let method = req
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
 
     if method == "initialize" {
         let sid = format!("mcp-session-{}", uuid::Uuid::new_v4());
@@ -395,7 +437,18 @@ async fn handle_single(st: &Arc<AppState>, headers: &axum::http::HeaderMap, req:
             },
         };
         let body = ok_bytes(id.unwrap_or(Value::Null), result);
-        log_rpc(st, ip, "initialize", "", "", started, true, 200, String::new(), format!("protocol={}", version));
+        log_rpc(
+            st,
+            ip,
+            "initialize",
+            "",
+            "",
+            started,
+            true,
+            200,
+            String::new(),
+            format!("protocol={}", version),
+        );
         let mut resp = Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "application/json")
@@ -414,8 +467,22 @@ async fn handle_single(st: &Arc<AppState>, headers: &axum::http::HeaderMap, req:
     {
         Some(s) => s.to_string(),
         None => {
-            log_rpc(st, ip, &method, "", "", started, false, 400, "Missing session ID".into(), String::new());
-            return SingleOut::Early(plain_response(StatusCode::BAD_REQUEST, "Missing session ID"));
+            log_rpc(
+                st,
+                ip,
+                &method,
+                "",
+                "",
+                started,
+                false,
+                400,
+                "Missing session ID".into(),
+                String::new(),
+            );
+            return SingleOut::Early(plain_response(
+                StatusCode::BAD_REQUEST,
+                "Missing session ID",
+            ));
         }
     };
     {
@@ -423,7 +490,18 @@ async fn handle_single(st: &Arc<AppState>, headers: &axum::http::HeaderMap, req:
         match sessions.get_mut(&sid) {
             Some(t) => *t = Instant::now(),
             None => {
-                log_rpc(st, ip, &method, "", "", started, false, 400, "Invalid session ID".into(), String::new());
+                log_rpc(
+                    st,
+                    ip,
+                    &method,
+                    "",
+                    "",
+                    started,
+                    false,
+                    400,
+                    "Invalid session ID".into(),
+                    String::new(),
+                );
                 return SingleOut::Early(plain_response(
                     StatusCode::BAD_REQUEST,
                     "Invalid session ID",
@@ -433,18 +511,51 @@ async fn handle_single(st: &Arc<AppState>, headers: &axum::http::HeaderMap, req:
     }
 
     if !has_id {
-        log_rpc(st, ip, &method, "", "", started, true, 202, String::new(), "notification".into());
+        log_rpc(
+            st,
+            ip,
+            &method,
+            "",
+            "",
+            started,
+            true,
+            202,
+            String::new(),
+            "notification".into(),
+        );
         return SingleOut::Notification;
     }
     let idv = id.unwrap_or(Value::Null);
 
     match method.as_str() {
         "ping" => {
-            log_rpc(st, ip, "ping", "", "", started, true, 200, String::new(), String::new());
+            log_rpc(
+                st,
+                ip,
+                "ping",
+                "",
+                "",
+                started,
+                true,
+                200,
+                String::new(),
+                String::new(),
+            );
             SingleOut::Json(ok_bytes(idv, json!({})))
         }
         "tools/list" => {
-            log_rpc(st, ip, "tools/list", "", "", started, true, 200, String::new(), String::new());
+            log_rpc(
+                st,
+                ip,
+                "tools/list",
+                "",
+                "",
+                started,
+                true,
+                200,
+                String::new(),
+                String::new(),
+            );
             SingleOut::Json(ok_bytes(idv, tools::tools_result()))
         }
         "tools/call" => {
@@ -461,17 +572,27 @@ async fn handle_single(st: &Arc<AppState>, headers: &axum::http::HeaderMap, req:
             let summary = args_summary(&args);
             if !tools::is_known_tool(&name) {
                 let msg = format!("tool '{}' not found: tool not found", name);
-                log_rpc(st, ip, "tools/call", &name, "", started, false, 200, msg.clone(), summary);
+                log_rpc(
+                    st,
+                    ip,
+                    "tools/call",
+                    &name,
+                    "",
+                    started,
+                    false,
+                    200,
+                    msg.clone(),
+                    summary,
+                );
                 return SingleOut::Json(error_bytes(idv, -32602, msg));
             }
             let cancel = Arc::new(AtomicBool::new(false));
             let _guard = CancelGuard(cancel.clone());
             let st2 = st.clone();
             let name2 = name.clone();
-            let joined = tokio::task::spawn_blocking(move || {
-                tools::call_tool(&st2, &name2, &args, &cancel)
-            })
-            .await;
+            let joined =
+                tokio::task::spawn_blocking(move || tools::call_tool(&st2, &name2, &args, &cancel))
+                    .await;
             let (out, account) = match joined {
                 Ok(o) => o,
                 Err(e) => (ToolOut::Err(format!("internal: {}", e)), None),
@@ -479,18 +600,46 @@ async fn handle_single(st: &Arc<AppState>, headers: &axum::http::HeaderMap, req:
             let account = account.unwrap_or_default();
             match out {
                 ToolOut::Ok(payload) => {
-                    log_rpc(st, ip, "tools/call", &name, &account, started, true, 200, String::new(), summary);
+                    log_rpc(
+                        st,
+                        ip,
+                        "tools/call",
+                        &name,
+                        &account,
+                        started,
+                        true,
+                        200,
+                        String::new(),
+                        summary,
+                    );
                     let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
                     let cr = CallResult {
-                        content: vec![CallContent { r#type: "text", text }],
+                        content: vec![CallContent {
+                            r#type: "text",
+                            text,
+                        }],
                         is_error: false,
                     };
                     SingleOut::Json(ok_bytes(idv, cr))
                 }
                 ToolOut::Err(msg) => {
-                    log_rpc(st, ip, "tools/call", &name, &account, started, false, 200, msg.clone(), summary);
+                    log_rpc(
+                        st,
+                        ip,
+                        "tools/call",
+                        &name,
+                        &account,
+                        started,
+                        false,
+                        200,
+                        msg.clone(),
+                        summary,
+                    );
                     let cr = CallResult {
-                        content: vec![CallContent { r#type: "text", text: msg }],
+                        content: vec![CallContent {
+                            r#type: "text",
+                            text: msg,
+                        }],
                         is_error: true,
                     };
                     SingleOut::Json(ok_bytes(idv, cr))
@@ -499,7 +648,18 @@ async fn handle_single(st: &Arc<AppState>, headers: &axum::http::HeaderMap, req:
         }
         _ => {
             let msg = format!("Method {} not found", method);
-            log_rpc(st, ip, &method, "", "", started, false, 200, msg.clone(), String::new());
+            log_rpc(
+                st,
+                ip,
+                &method,
+                "",
+                "",
+                started,
+                false,
+                200,
+                msg.clone(),
+                String::new(),
+            );
             SingleOut::Json(error_bytes(idv, -32601, msg))
         }
     }
@@ -508,10 +668,9 @@ async fn handle_single(st: &Arc<AppState>, headers: &axum::http::HeaderMap, req:
 async fn handle_get(State(_st): State<Arc<AppState>>) -> Response {
     // Hold an idle SSE stream open, like the Go server did; server-initiated
     // events are never sent.
-    let stream = tokio_stream::wrappers::IntervalStream::new(tokio::time::interval(
-        Duration::from_secs(30),
-    ))
-    .map(|_| Ok::<Bytes, std::convert::Infallible>(Bytes::new()));
+    let stream =
+        tokio_stream::wrappers::IntervalStream::new(tokio::time::interval(Duration::from_secs(30)))
+            .map(|_| Ok::<Bytes, std::convert::Infallible>(Bytes::new()));
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/event-stream")
@@ -534,7 +693,10 @@ async fn handle_delete(
     // mcp-go answered 200 but kept the session usable afterwards; mirror that
     // so DELETE-happy clients do not lock themselves out.
     let _ = sid;
-    Response::builder().status(StatusCode::OK).body(Body::empty()).unwrap()
+    Response::builder()
+        .status(StatusCode::OK)
+        .body(Body::empty())
+        .unwrap()
 }
 
 // ---------------------------------------------------------------------------
@@ -667,7 +829,10 @@ async fn ui_events(
     State(st): State<Arc<AppState>>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let page = params.get("page").and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
+    let page = params
+        .get("page")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(1);
     let per = params
         .get("per")
         .and_then(|v| v.parse::<usize>().ok())

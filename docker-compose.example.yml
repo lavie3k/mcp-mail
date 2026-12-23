@@ -21,6 +21,13 @@ services:
       - "127.0.0.1:8090:8090"
     volumes:
       - ./data:/data
+    # Liveness: GET /healthz needs no token. bash is in debian:bookworm-slim.
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8090 && printf \"GET /healthz HTTP/1.0\\r\\n\\r\\n\" >&3 && head -n1 <&3 | grep -q \" 200 \"'"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     environment:
       MAIL_MCP_ADDR: ":8090"
       MAIL_MCP_TOKEN: "CHANGE_ME_long_random_bearer_token"

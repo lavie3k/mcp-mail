@@ -554,6 +554,7 @@ dependencies = [
  "axum",
  "chrono",
  "html-escape",
+ "http-body-util",
  "imap",
  "imap-proto",
  "mailparse",
@@ -562,8 +563,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "tokio",
  "tokio-stream",
+ "tower",
  "uuid",
 ]
 

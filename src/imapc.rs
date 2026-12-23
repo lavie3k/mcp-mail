@@ -22,6 +22,15 @@ pub const MAX_SCAN_RECENT: usize = 50;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const SNIPPET_PARTIAL: u32 = 4096;
+/// Envelope-date slack when judging whether a spam-side message arrived
+/// during the wait: spam UIDs cannot be compared with INBOX baselines.
+const SPAM_DATE_SKEW: chrono::Duration = chrono::Duration::seconds(60);
+
+/// First probe result per account: the selected mailbox name (as sent back
+/// to SELECT, e.g. MUTF-7 for Gmail) or None when there is none. Reported
+/// once per process, not once per poll.
+static SPAM_PROBED: LazyLock<Mutex<HashMap<String, Option<String>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Fetched MIME part sections by UID.
 type SectionData = HashMap<u32, Vec<u8>>;
@@ -107,6 +116,123 @@ impl Session {
         self.uid_next = data.uid_next.unwrap_or(0);
         Ok(())
     }
+
+    /// Resolves the spam fallback mailbox: the configured name, or
+    /// auto-detected via LIST (\Junk) when unset - folder names are
+    /// localized (Gmail in Vietnamese has no "[Gmail]/Spam"), while the
+    /// flag is stable. Returns the wire form for SELECT (MUTF-7 on Gmail).
+    /// Logged once per process; the session ends on the primary mailbox.
+    fn probe_spam(&mut self) -> Option<String> {
+        if self.acct.spam_disabled {
+            return None;
+        }
+        if let Some(cached) = SPAM_PROBED.lock().unwrap().get(&self.acct.name) {
+            return cached.clone();
+        }
+        let wire = if self.acct.spam_mailbox.is_empty() {
+            self.detect_junk_mailbox()
+        } else {
+            let name = self.acct.spam_mailbox.clone();
+            if self.s().select(name.clone()).is_ok() {
+                Some(name)
+            } else {
+                None
+            }
+        };
+        let _ = self.refresh();
+        eprintln!(
+            "mcp-mail: {} spam fallback {}: {}",
+            chrono::Local::now().format("%Y/%m/%d %H:%M:%S"),
+            if wire.is_some() {
+                "watching"
+            } else {
+                "disabled:"
+            },
+            wire.clone()
+                .unwrap_or_else(|| "no junk mailbox found".into())
+        );
+        SPAM_PROBED
+            .lock()
+            .unwrap()
+            .insert(self.acct.name.clone(), wire.clone());
+        wire
+    }
+
+    /// Finds the server's junk mailbox by the \Junk LIST flag, keeping the
+    /// exact quoted wire name so SELECT can replay it.
+    fn detect_junk_mailbox(&mut self) -> Option<String> {
+        let raw = self
+            .s()
+            .run_command_and_read_response("LIST \"\" \"*\"")
+            .ok()?;
+        let text = String::from_utf8_lossy(&raw);
+        text.lines()
+            .filter(|l| l.starts_with("* LIST"))
+            .find(|l| l.contains("\\Junk"))
+            .and_then(list_wire_name)
+    }
+
+    /// Searches the spam mailbox for matches and restores the primary
+    /// mailbox selection. UIDs are spam-mailbox-local.
+    fn search_spam(&mut self, wire: &str, filters: &Filters) -> Result<Vec<u32>, String> {
+        self.s()
+            .select(wire)
+            .map_err(|e| format!("imap: select {}: {}", wire, e))?;
+        let uids = search(self, filters, 0);
+        let _ = self.refresh();
+        uids
+    }
+
+    /// Reads one spam-side message and restores the primary selection.
+    fn read_spam_hit(
+        &mut self,
+        wire: &str,
+        uid: u32,
+        max_chars: usize,
+    ) -> Result<ReadResult, String> {
+        self.s()
+            .select(wire)
+            .map_err(|e| format!("imap: select {}: {}", wire, e))?;
+        let res = self.read(uid, max_chars);
+        let _ = self.refresh();
+        res
+    }
+}
+
+/// Extracts the quoted mailbox name from a LIST reply line, resolving
+/// backslash escapes so SELECT receives the exact wire form.
+fn list_wire_name(line: &str) -> Option<String> {
+    let rest = line.split_once(") ")?.1;
+    // Skip the quoted hierarchy delimiter.
+    let rest = rest.strip_prefix('"')?;
+    let rest = rest.split_once("\" ")?.1;
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => break,
+            '\\' => out.push(chars.next()?),
+            _ => out.push(c),
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Whether a message's envelope date is at or after `since` (with skew).
+/// Missing or unparseable dates never qualify: a spam message from before
+/// the wait must not satisfy it.
+fn arrived_after(payload: &Map<String, Value>, since: DateTime<Utc>) -> bool {
+    payload
+        .get("date")
+        .and_then(Value::as_str)
+        .and_then(|d| DateTime::parse_from_rfc3339(d).ok())
+        .map(|dt| dt.with_timezone(&Utc) >= since)
+        .unwrap_or(false)
 }
 
 impl Drop for Session {
@@ -206,7 +332,10 @@ impl Drop for SessionGuard {
             let mut idle = POOL.idle.lock().unwrap();
             let bucket = idle.entry(s.account_name()).or_default();
             if bucket.len() < POOL_PER_ACCOUNT {
-                bucket.push(Idle { session: s, since: Instant::now() });
+                bucket.push(Idle {
+                    session: s,
+                    since: Instant::now(),
+                });
             }
             // Over the cap: dropping the session logs it out.
         }
@@ -227,7 +356,9 @@ pub fn acquire(acct: &Arc<Account>) -> Result<SessionGuard, String> {
                     continue;
                 }
                 if session.refresh().is_ok() {
-                    return Ok(SessionGuard { inner: Some(session) });
+                    return Ok(SessionGuard {
+                        inner: Some(session),
+                    });
                 }
                 continue;
             }
@@ -424,7 +555,10 @@ fn parse_env_date(raw: &str) -> Option<DateTime<FixedOffset>> {
 /// INTERNALDATE is never fetched). Unparseable or missing -> Go's zero time.
 fn date_string(meta: &Meta) -> String {
     match meta.env_date.as_deref().and_then(parse_env_date) {
-        Some(dt) => dt.with_timezone(&Utc).format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        Some(dt) => dt
+            .with_timezone(&Utc)
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string(),
         None => "0001-01-01T00:00:00Z".to_string(),
     }
 }
@@ -481,18 +615,18 @@ fn consider_text_part(
     if !common.ty.ty.eq_ignore_ascii_case("text") {
         return;
     }
-    let charset = common
-        .ty
-        .params
-        .as_ref()
-        .and_then(|params| {
-            params
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("charset"))
-                .map(|(_, v)| v.to_string())
-        });
+    let charset = common.ty.params.as_ref().and_then(|params| {
+        params
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("charset"))
+            .map(|(_, v)| v.to_string())
+    });
     let spec = PartSpec {
-        path: if path.is_empty() { vec![1] } else { path.to_vec() },
+        path: if path.is_empty() {
+            vec![1]
+        } else {
+            path.to_vec()
+        },
         charset,
         encoding: cte_string(enc),
         html: common.ty.subtype.eq_ignore_ascii_case("html"),
@@ -659,8 +793,11 @@ fn decode_part_text(spec: &PartSpec, data: &[u8]) -> String {
     } else {
         spec.encoding.clone()
     };
-    let mut msg = format!("Content-Type: {}\r\nContent-Transfer-Encoding: {}\r\n\r\n", ct, cte)
-        .into_bytes();
+    let mut msg = format!(
+        "Content-Type: {}\r\nContent-Transfer-Encoding: {}\r\n\r\n",
+        ct, cte
+    )
+    .into_bytes();
     msg.extend_from_slice(data);
 
     let text = match mailparse::parse_mail(&msg) {
@@ -670,7 +807,11 @@ fn decode_part_text(spec: &PartSpec, data: &[u8]) -> String {
         },
         Err(_) => raw_fallback,
     };
-    let text = if spec.html { text::flatten(&text) } else { text };
+    let text = if spec.html {
+        text::flatten(&text)
+    } else {
+        text
+    };
     text.replace("\r\n", "\n")
 }
 
@@ -739,8 +880,17 @@ pub fn list_messages(
         let g_uids: Vec<u32> = items.iter().map(|(u, _)| *u).collect();
         let bodies = s.fetch_sections(&g_uids, path, *partial)?;
         for (uid, spec) in items {
-            let text = decode_part_text(spec, bodies.get(uid).map(|v| v.as_slice()).unwrap_or_default());
-            if text.trim().is_empty() && partial.is_some() && choice_by_uid.get(uid).and_then(|c| c.html.as_ref()).is_some() {
+            let text = decode_part_text(
+                spec,
+                bodies.get(uid).map(|v| v.as_slice()).unwrap_or_default(),
+            );
+            if text.trim().is_empty()
+                && partial.is_some()
+                && choice_by_uid
+                    .get(uid)
+                    .and_then(|c| c.html.as_ref())
+                    .is_some()
+            {
                 let html_spec = choice_by_uid.get(uid).and_then(|c| c.html.clone()).unwrap();
                 plain_retry.push((*uid, html_spec));
                 continue;
@@ -750,14 +900,20 @@ pub fn list_messages(
     }
     for (uid, spec) in &plain_retry {
         let bodies = s.fetch_sections(&[*uid], &spec.path, None)?;
-        let text = decode_part_text(spec, bodies.get(uid).map(|v| v.as_slice()).unwrap_or_default());
+        let text = decode_part_text(
+            spec,
+            bodies.get(uid).map(|v| v.as_slice()).unwrap_or_default(),
+        );
         snippets.insert(*uid, text::snippet(&text));
     }
     if !fallback.is_empty() {
         let (metas, bodies) = s.fetch_full(&fallback)?;
         for meta in &metas {
             let raw = bodies.get(&meta.uid).cloned().unwrap_or_default();
-            snippets.insert(meta.uid, text::snippet(&text::parse_message(&raw, 200).text));
+            snippets.insert(
+                meta.uid,
+                text::snippet(&text::parse_message(&raw, 200).text),
+            );
         }
     }
 
@@ -776,12 +932,7 @@ pub fn list_messages(
     Ok(out)
 }
 
-fn push_group(
-    groups: &mut Vec<PartGroup>,
-    uid: u32,
-    spec: &PartSpec,
-    partial: Option<u32>,
-) {
+fn push_group(groups: &mut Vec<PartGroup>, uid: u32, spec: &PartSpec, partial: Option<u32>) {
     for g in groups.iter_mut() {
         if g.0 == spec.path && g.1 == partial {
             g.2.push((uid, spec.clone()));
@@ -800,7 +951,11 @@ pub struct ReadResult {
 }
 
 /// Fetches and decodes one message by UID.
-pub fn read_message(acct: &Arc<Account>, uid: u32, max_chars: usize) -> Result<Map<String, Value>, String> {
+pub fn read_message(
+    acct: &Arc<Account>,
+    uid: u32,
+    max_chars: usize,
+) -> Result<Map<String, Value>, String> {
     Ok(acquire(acct)?.read(uid, max_chars)?.payload)
 }
 
@@ -827,14 +982,20 @@ impl Session {
                     let bodies = self
                         .fetch_sections(&[uid], &p.path, None)
                         .map_err(|e| format!("imap: fetch uid {}: {}", uid, e))?;
-                    full = decode_part_text(p, bodies.get(&uid).map(|v| v.as_slice()).unwrap_or_default());
+                    full = decode_part_text(
+                        p,
+                        bodies.get(&uid).map(|v| v.as_slice()).unwrap_or_default(),
+                    );
                 }
                 if full.trim().is_empty() {
                     if let Some(h) = &choice.html {
                         let bodies = self
                             .fetch_sections(&[uid], &h.path, None)
                             .map_err(|e| format!("imap: fetch uid {}: {}", uid, e))?;
-                        full = decode_part_text(h, bodies.get(&uid).map(|v| v.as_slice()).unwrap_or_default());
+                        full = decode_part_text(
+                            h,
+                            bodies.get(&uid).map(|v| v.as_slice()).unwrap_or_default(),
+                        );
                     }
                 }
                 Ok(self.build_result(&meta, &full, max_chars))
@@ -861,7 +1022,11 @@ impl Session {
         payload.insert("code".into(), json!(parsed.code));
         payload.insert(
             "links".into(),
-            if parsed.links.is_empty() { Value::Null } else { json!(parsed.links) },
+            if parsed.links.is_empty() {
+                Value::Null
+            } else {
+                json!(parsed.links)
+            },
         );
         if parsed.truncated {
             payload.insert("text_truncated".into(), json!(true));
@@ -891,7 +1056,11 @@ impl Session {
         payload.insert("code".into(), json!(text::one_time_code(&full)));
         payload.insert(
             "links".into(),
-            if links.is_empty() { Value::Null } else { json!(links) },
+            if links.is_empty() {
+                Value::Null
+            } else {
+                json!(links)
+            },
         );
         if truncated {
             payload.insert("text_truncated".into(), json!(true));
@@ -928,9 +1097,18 @@ pub fn wait_for_message(
 ) -> Result<Option<WaitHit>, String> {
     let mut guard = acquire(acct)?;
     let s = guard.live();
-    let baseline = if after_uid > 0 { after_uid } else { s.latest_uid() };
+    let baseline = if after_uid > 0 {
+        after_uid
+    } else {
+        s.latest_uid()
+    };
     let deadline = Instant::now() + timeout;
     let mut reopened = false;
+    // Spam fallback: matched spam counts only when its envelope date says
+    // it arrived during this wait (spam UIDs are not comparable to INBOX).
+    let spam_since = Utc::now() - SPAM_DATE_SKEW;
+    let spam = s.probe_spam();
+    let mut spam_seen: u32 = 0;
 
     loop {
         let uids = match search(s, filters, baseline + 1) {
@@ -952,6 +1130,32 @@ pub fn wait_for_message(
             if uid > baseline {
                 let res = s.read(uid, DEFAULT_MAX_CHARS)?;
                 return Ok(Some((uid, res.payload)));
+            }
+        }
+        if let Some(sname) = &spam {
+            match s.search_spam(sname, filters) {
+                Ok(spam_uids) => {
+                    for &uid in spam_uids.iter().rev() {
+                        if uid <= spam_seen {
+                            break;
+                        }
+                        let res = s.read_spam_hit(sname, uid, DEFAULT_MAX_CHARS)?;
+                        if arrived_after(&res.payload, spam_since) {
+                            let mut payload = res.payload;
+                            payload.insert("mailbox".into(), json!(sname.clone()));
+                            return Ok(Some((uid, payload)));
+                        }
+                        spam_seen = spam_seen.max(uid);
+                    }
+                }
+                Err(e) => {
+                    if reopened {
+                        return Err(e);
+                    }
+                    s.reopen()?;
+                    reopened = true;
+                    continue;
+                }
             }
         }
         if Instant::now() > deadline {
@@ -996,11 +1200,18 @@ pub fn wait_for_otp(
 ) -> Result<Option<OtpMatch>, String> {
     let mut guard = acquire(acct)?;
     let s = guard.live();
-    let mut baseline = if after_uid > 0 { after_uid } else { s.latest_uid() };
-
-    let extract = |full: &str| -> Option<String> {
-        extract_code(full, code_re, code_length)
+    let mut baseline = if after_uid > 0 {
+        after_uid
+    } else {
+        s.latest_uid()
     };
+    // Spam fallback: see wait_for_message. scan_recent scans both boxes;
+    // the wait phase gates spam hits on the envelope date.
+    let spam_since = Utc::now() - SPAM_DATE_SKEW;
+    let spam = s.probe_spam();
+    let mut spam_seen: u32 = 0;
+
+    let extract = |full: &str| -> Option<String> { extract_code(full, code_re, code_length) };
 
     if scan_recent > 0 {
         let all = search(s, filters, 0)?;
@@ -1017,6 +1228,31 @@ pub fn wait_for_otp(
                     payload: finish_otp_payload(res.payload, &code),
                     recent: true,
                 }));
+            }
+        }
+        if let Some(sname) = &spam {
+            if let Ok(spam_uids) = s.search_spam(sname, filters) {
+                let mut srecent: Vec<u32> = tail_uids(&spam_uids, scan_recent);
+                srecent.reverse();
+                for uid in srecent {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Ok(None);
+                    }
+                    match s.read_spam_hit(sname, uid, MAX_MAX_CHARS) {
+                        Ok(res) => {
+                            if let Some(code) = extract(&res.full_text) {
+                                let mut payload = finish_otp_payload(res.payload, &code);
+                                payload.insert("mailbox".into(), json!(sname.clone()));
+                                return Ok(Some(OtpMatch {
+                                    uid,
+                                    payload,
+                                    recent: true,
+                                }));
+                            }
+                        }
+                        Err(_) => break, // mailbox vanished mid-scan; keep the INBOX result path
+                    }
+                }
             }
         }
     }
@@ -1053,6 +1289,40 @@ pub fn wait_for_otp(
             // Checked and codeless: never look at it again.
             baseline = baseline.max(uid);
         }
+        if let Some(sname) = &spam {
+            match s.search_spam(sname, filters) {
+                Ok(spam_uids) => {
+                    for &uid in spam_uids.iter().rev() {
+                        if uid <= spam_seen {
+                            break;
+                        }
+                        let res = s.read_spam_hit(sname, uid, MAX_MAX_CHARS)?;
+                        if !arrived_after(&res.payload, spam_since) {
+                            spam_seen = spam_seen.max(uid);
+                            continue;
+                        }
+                        if let Some(code) = extract(&res.full_text) {
+                            let mut payload = finish_otp_payload(res.payload, &code);
+                            payload.insert("mailbox".into(), json!(sname.clone()));
+                            return Ok(Some(OtpMatch {
+                                uid,
+                                payload,
+                                recent: false,
+                            }));
+                        }
+                        spam_seen = spam_seen.max(uid);
+                    }
+                }
+                Err(e) => {
+                    if reopened {
+                        return Err(e);
+                    }
+                    s.reopen()?;
+                    reopened = true;
+                    continue;
+                }
+            }
+        }
         if Instant::now() > deadline {
             return Ok(None);
         }
@@ -1065,16 +1335,28 @@ pub fn wait_for_otp(
 
 /// Applies the custom matcher (or the default 4-8 digit rule) plus the
 /// code_length filter to a message body.
-pub fn extract_code(full: &str, code_re: Option<&regex::Regex>, code_length: Option<usize>) -> Option<String> {
+pub fn extract_code(
+    full: &str,
+    code_re: Option<&regex::Regex>,
+    code_length: Option<usize>,
+) -> Option<String> {
     let found: Option<String> = match code_re {
         Some(re) => re.captures_iter(full).find_map(|c| {
             let m = c.get(1).or_else(|| c.get(0))?;
             let s = m.as_str().to_string();
-            if s.is_empty() { None } else { Some(s) }
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
         }),
         None => {
             let c = text::one_time_code(full);
-            if c.is_empty() { None } else { Some(c) }
+            if c.is_empty() {
+                None
+            } else {
+                Some(c)
+            }
         }
     };
     let code = found?;

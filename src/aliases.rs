@@ -113,12 +113,7 @@ impl AliasStore {
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "aliases.json.tmp".to_string());
-        let tmp_path = format!(
-            "{}/{}.tmp{}",
-            self.dir,
-            base,
-            std::process::id()
-        );
+        let tmp_path = format!("{}/{}.tmp{}", self.dir, base, std::process::id());
         let mut tmp = fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
         if tmp.write_all(&raw).is_err() || tmp.flush().is_err() {
             let _ = fs::remove_file(&tmp_path);

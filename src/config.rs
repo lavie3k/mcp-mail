@@ -20,6 +20,13 @@ pub struct Account {
     pub platform: String,
     /// Optional usage instructions overriding the generated guide text.
     pub usage: String,
+    /// Fallback mailbox searched by mail_wait/mail_otp when the primary one
+    /// has no match. Empty = auto-detect the junk mailbox via LIST (\Junk),
+    /// which survives localized folder names (e.g. Gmail in Vietnamese);
+    /// an explicit name is used verbatim; "-" disables the fallback.
+    pub spam_mailbox: String,
+    /// Set when SPAM_MAILBOX is "-": the fallback is off for this account.
+    pub spam_disabled: bool,
 }
 
 impl Account {
@@ -169,9 +176,15 @@ fn load_account(name: &str, use_globals: bool) -> Result<Account, String> {
         known_addresses: split_list(&lookup("KNOWN_ADDRESSES")),
         platform: lookup("PLATFORM"),
         usage: lookup("USAGE"),
+        spam_mailbox: lookup("SPAM_MAILBOX"),
+        spam_disabled: false,
     };
     if a.imap_mailbox.is_empty() {
         a.imap_mailbox = "INBOX".to_string();
+    }
+    if a.spam_mailbox == "-" {
+        a.spam_mailbox = String::new();
+        a.spam_disabled = true;
     }
     if a.imap_addr.is_empty() {
         return Err(format!("account {}: IMAP_ADDR is required", name));

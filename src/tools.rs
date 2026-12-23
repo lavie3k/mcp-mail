@@ -59,11 +59,17 @@ const ACCOUNT_PROP: Prop = Prop {
 };
 
 fn str_prop(desc: &'static str) -> Prop {
-    Prop { description: desc, r#type: "string" }
+    Prop {
+        description: desc,
+        r#type: "string",
+    }
 }
 
 fn num_prop(desc: &'static str) -> Prop {
-    Prop { description: desc, r#type: "number" }
+    Prop {
+        description: desc,
+        r#type: "number",
+    }
 }
 
 fn schema(props: Vec<(&'static str, Prop)>) -> InputSchema {
@@ -130,7 +136,7 @@ pub fn tools_result() -> ToolsResult {
         },
         ToolDef {
             annotations: ANNOTATIONS,
-            description: "Read-only. Wait for a NEW message (UID greater than after_uid) that matches the filters, then return it decoded with the one-time code and links. Use it right after submitting a registration: pass the after_uid from mail_status (taken just before the submit). With after_uid omitted, only mail arriving after this call is considered. found=false means nothing arrived within the timeout.",
+            description: "Read-only. Wait for a NEW message (UID greater than after_uid) that matches the filters, then return it decoded with the one-time code and links. Use it right after submitting a registration: pass the after_uid from mail_status (taken just before the submit). With after_uid omitted, only mail arriving after this call is considered. The spam mailbox is watched too; a match found there carries a mailbox field. found=false means nothing arrived within the timeout.",
             input_schema: schema(vec![
                 ("account", ACCOUNT_PROP),
                 ("after_uid", num_prop("Baseline UID from mail_status (taken before submitting). 0 = now.")),
@@ -143,7 +149,7 @@ pub fn tools_result() -> ToolsResult {
         },
         ToolDef {
             annotations: ANNOTATIONS,
-            description: "Read-only. Find a one-time code (OTP): wait for a NEW message (UID greater than after_uid) matching from/subject/to and return it with the extracted code; set scan_recent to also search the newest already-delivered messages first. By default any run of 4-8 digits counts as the code; code_length accepts only codes with exactly that many digits, and code_regex overrides the pattern entirely (whole match, or capture group 1 when present). A matching message without a code keeps the wait running. found=false with scanned_recent on timeout.",
+            description: "Read-only. Find a one-time code (OTP): wait for a NEW message (UID greater than after_uid) matching from/subject/to and return it with the extracted code; set scan_recent to also search the newest already-delivered messages first. Both the primary and the spam mailbox are scanned; a match found in spam carries a mailbox field. By default any run of 4-8 digits counts as the code; code_length accepts only codes with exactly that many digits, and code_regex overrides the pattern entirely (whole match, or capture group 1 when present). A matching message without a code keeps the wait running. found=false with scanned_recent on timeout.",
             input_schema: schema(vec![
                 ("account", ACCOUNT_PROP),
                 ("after_uid", num_prop("Baseline UID from mail_status (taken before submitting). 0 = now.")),
@@ -207,23 +213,20 @@ pub fn call_tool(
 }
 
 fn resolve_account(state: &AppState, args: &Map<String, Value>) -> Result<Arc<Account>, String> {
-    state
-        .cfg
-        .resolve(&arg_str(args, "account"))
-        .cloned()
+    state.cfg.resolve(&arg_str(args, "account")).cloned()
 }
 
 pub fn is_known_tool(name: &str) -> bool {
     matches!(
         name,
         "mail_add"
-        | "mail_aliases"
-        | "mail_guide"
-        | "mail_list"
-        | "mail_read"
-        | "mail_status"
-        | "mail_wait"
-        | "mail_otp"
+            | "mail_aliases"
+            | "mail_guide"
+            | "mail_list"
+            | "mail_read"
+            | "mail_status"
+            | "mail_wait"
+            | "mail_otp"
     )
 }
 
@@ -277,7 +280,10 @@ fn mail_add(state: &AppState, account: &Arc<Account>, args: &Map<String, Value>)
                 account.name
             ));
         }
-        match state.store.append_minted(account, label.clone(), task_id.clone()) {
+        match state
+            .store
+            .append_minted(account, label.clone(), task_id.clone())
+        {
             Ok(e) => (e.address.clone(), e.tag.clone()),
             Err(e) => return ToolOut::Err(format!("record alias: {}", e)),
         }
@@ -420,7 +426,11 @@ fn mail_status(account: &Arc<Account>) -> ToolOut {
     }
 }
 
-fn mail_wait(account: &Arc<Account>, args: &Map<String, Value>, cancel: &Arc<AtomicBool>) -> ToolOut {
+fn mail_wait(
+    account: &Arc<Account>,
+    args: &Map<String, Value>,
+    cancel: &Arc<AtomicBool>,
+) -> ToolOut {
     let filters = filters_from(args);
     if filters.is_empty() {
         return ToolOut::Err(
@@ -434,13 +444,8 @@ fn mail_wait(account: &Arc<Account>, args: &Map<String, Value>, cancel: &Arc<Ato
         imapc::MAX_WAIT_SECS as usize,
     ) as u64;
 
-    let found = imapc::wait_for_message(
-        account,
-        &filters,
-        after,
-        Duration::from_secs(secs),
-        cancel,
-    );
+    let found =
+        imapc::wait_for_message(account, &filters, after, Duration::from_secs(secs), cancel);
     match found {
         Ok(Some((uid, mut payload))) => {
             payload.insert("account".into(), json!(account.name));
@@ -457,7 +462,11 @@ fn mail_wait(account: &Arc<Account>, args: &Map<String, Value>, cancel: &Arc<Ato
     }
 }
 
-fn mail_otp(account: &Arc<Account>, args: &Map<String, Value>, cancel: &Arc<AtomicBool>) -> ToolOut {
+fn mail_otp(
+    account: &Arc<Account>,
+    args: &Map<String, Value>,
+    cancel: &Arc<AtomicBool>,
+) -> ToolOut {
     let filters = filters_from(args);
     let after = arg_f64(args, "after_uid").unwrap_or(0.0).max(0.0) as u32;
     let secs = clamp(
@@ -466,7 +475,9 @@ fn mail_otp(account: &Arc<Account>, args: &Map<String, Value>, cancel: &Arc<Atom
         imapc::MAX_WAIT_SECS as usize,
     ) as u64;
     let scan_recent = clamp(
-        arg_f64(args, "scan_recent").unwrap_or(0.0).min(imapc::MAX_SCAN_RECENT as f64),
+        arg_f64(args, "scan_recent")
+            .unwrap_or(0.0)
+            .min(imapc::MAX_SCAN_RECENT as f64),
         0,
         imapc::MAX_SCAN_RECENT,
     );
