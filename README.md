@@ -13,7 +13,7 @@ strings, HTTP statuses) — existing clients (ARTEX) need no changes.
 | Tool | Purpose |
 |---|---|
 | `mail_guide` | **Start here.** Which alias address to use on each platform, and the OTP workflow |
-| `mail_add` | Record the address a program mails to; omit `address` to mint the next sequential alias (tag 1, 2, 3, ...) |
+| `mail_add` | Record the address a program mails to; omit `address` to mint the next sequential alias (tag 1, 2, 3, ...). Recorded addresses are domain-checked against the account's configured addresses |
 | `mail_aliases` | Recorded aliases, configured inbox addresses, minting capability |
 | `mail_list` | Newest messages with envelope + snippet; filter `from` / `subject` / `to`, `limit` ≤ 50 |
 | `mail_read` | One message by `uid`: decoded headers, flattened body, one-time code and links |
@@ -91,6 +91,8 @@ HTTP Basic works too). Shows:
 - the platform guide (address pattern, target inbox, usage text per account),
 - the usage log: time, tool, account, duration, argument summary, error, IP —
   paginated (50 per page), auto-refresh 3 s, events kept **2 days**,
+  filterable by account and by tool (the counters follow the filter),
+- per-tool latency (p50/p95/max, computed from retained events),
 - alias counts and minting capability per account.
 
 Every call is also appended to `./data/logs/usage-YYYYMMDD.jsonl` (one JSON

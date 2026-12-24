@@ -202,18 +202,25 @@ impl UsageLog {
     }
 
     /// One page of events (newest first) plus aggregate counters and
-    /// pagination info, for the dashboard.
-    pub fn snapshot(&self, page: usize, per: usize) -> Value {
+    /// pagination info, for the dashboard. `filter` restricts events and
+    /// (when active) the aggregates to the matching subset.
+    pub fn snapshot(&self, page: usize, per: usize, filter: &EventFilter) -> Value {
         let st = self.state.lock().unwrap();
-        let total = st.events.len();
+        let matched: Vec<&LogEvent> = if filter.is_empty() {
+            st.events.iter().rev().collect()
+        } else {
+            st.events
+                .iter()
+                .rev()
+                .filter(|e| filter.matches(e))
+                .collect()
+        };
+        let total = matched.len();
         let pages = (total + per - 1) / per.max(1);
         let page = page.clamp(1, pages.max(1));
-        let skip = (page - 1) * per;
-        let events: Vec<Value> = st
-            .events
+        let events: Vec<Value> = matched
             .iter()
-            .rev()
-            .skip(skip)
+            .skip((page - 1) * per)
             .take(per)
             .map(|e| e.to_json())
             .collect();
@@ -223,16 +230,57 @@ impl UsageLog {
             "total": total,
             "pages": pages,
         });
-        let per_tool: Map<String, Value> = st
-            .per_tool
-            .iter()
-            .map(|(k, v)| (k.clone(), json!(v)))
-            .collect();
-        let per_method: Map<String, Value> = st
-            .per_method
-            .iter()
-            .map(|(k, v)| (k.clone(), json!(v)))
-            .collect();
+
+        // Boot-wide counters when unfiltered (they also cover events that
+        // rotated out of the ring); the matching subset otherwise.
+        let (total_calls, errors, per_tool, per_method) = if filter.is_empty() {
+            (
+                st.total,
+                st.errors,
+                st.per_tool.clone(),
+                st.per_method.clone(),
+            )
+        } else {
+            let mut per_tool: HashMap<String, u64> = HashMap::new();
+            let mut per_method: HashMap<String, u64> = HashMap::new();
+            let mut errors = 0u64;
+            for e in matched.iter() {
+                if !e.ok {
+                    errors += 1;
+                }
+                if !e.tool.is_empty() {
+                    *per_tool.entry(e.tool.clone()).or_insert(0) += 1;
+                }
+                if !e.method.is_empty() {
+                    *per_method.entry(e.method.clone()).or_insert(0) += 1;
+                }
+            }
+            (total as u64, errors, per_tool, per_method)
+        };
+
+        // Latency per tool from the events still in the ring.
+        let mut by_tool: HashMap<String, Vec<u64>> = HashMap::new();
+        for e in matched.iter() {
+            if !e.tool.is_empty() {
+                by_tool
+                    .entry(e.tool.clone())
+                    .or_default()
+                    .push(e.duration_ms);
+            }
+        }
+        let mut latency = Map::new();
+        for (tool, mut v) in by_tool {
+            v.sort_unstable();
+            latency.insert(
+                tool,
+                json!({
+                    "p50_ms": pct(&v, 0.50),
+                    "p95_ms": pct(&v, 0.95),
+                    "max_ms": v[v.len() - 1],
+                }),
+            );
+        }
+
         json!({
             "server": {
                 "name": "mail",
@@ -241,15 +289,47 @@ impl UsageLog {
                 "now": chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             },
             "stats": {
-                "total": st.total,
-                "errors": st.errors,
-                "per_tool": per_tool,
-                "per_method": per_method,
+                "total": total_calls,
+                "errors": errors,
+                "per_tool": count_map(&per_tool),
+                "per_method": count_map(&per_method),
+                "latency": latency,
             },
             "pagination": pagination,
             "events": events,
         })
     }
+}
+
+/// Restricts the dashboard feed. Empty fields mean "no restriction".
+#[derive(Default)]
+pub struct EventFilter {
+    pub account: String,
+    pub tool: String,
+}
+
+impl EventFilter {
+    fn is_empty(&self) -> bool {
+        self.account.is_empty() && self.tool.is_empty()
+    }
+
+    fn matches(&self, e: &LogEvent) -> bool {
+        (self.account.is_empty() || e.account == self.account)
+            && (self.tool.is_empty() || e.tool == self.tool)
+    }
+}
+
+fn count_map(h: &HashMap<String, u64>) -> Map<String, Value> {
+    h.iter().map(|(k, v)| (k.clone(), json!(v))).collect()
+}
+
+/// Nearest-rank percentile of a non-empty sorted slice.
+fn pct(sorted: &[u64], p: f64) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let idx = ((p * sorted.len() as f64).ceil() as usize).saturating_sub(1);
+    sorted[idx.min(sorted.len() - 1)]
 }
 
 /// Compact "k=v" summary of a tools/call argument map. Search filters and
@@ -386,14 +466,57 @@ mod tests {
             e.detail = format!("n={}", i);
             log.record(e);
         }
-        let snap = log.snapshot(2, 2);
+        let snap = log.snapshot(2, 2, &EventFilter::default());
         assert_eq!(snap["pagination"]["total"], 5);
         assert_eq!(snap["pagination"]["pages"], 3);
         assert_eq!(snap["pagination"]["page"], 2);
         assert_eq!(snap["events"].as_array().unwrap().len(), 2);
         assert_eq!(snap["stats"]["total"], 5);
         // Page 1 holds the two newest records.
-        let first = log.snapshot(1, 2);
+        let first = log.snapshot(1, 2, &EventFilter::default());
         assert_eq!(first["events"][0]["detail"], "n=4");
+    }
+
+    #[test]
+    fn snapshot_filters_by_account_and_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = UsageLog::new(dir.path().join("logs").to_str().unwrap().to_string());
+        for (account, tool) in [
+            ("demo", "mail_add"),
+            ("demo", "mail_add"),
+            ("other", "mail_status"),
+        ] {
+            let mut e = ev(tool);
+            e.account = account.into();
+            log.record(e);
+        }
+
+        let f = EventFilter {
+            account: "demo".into(),
+            tool: String::new(),
+        };
+        let snap = log.snapshot(1, 50, &f);
+        assert_eq!(snap["pagination"]["total"], 2);
+        assert_eq!(snap["stats"]["total"], 2); // aggregates follow the filter
+        assert_eq!(snap["stats"]["per_tool"]["mail_add"], 2);
+        assert!(snap["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["account"] == "demo"));
+
+        let f = EventFilter {
+            account: String::new(),
+            tool: "mail_status".into(),
+        };
+        let snap = log.snapshot(1, 50, &f);
+        assert_eq!(snap["pagination"]["total"], 1);
+        assert_eq!(snap["stats"]["per_tool"]["mail_status"], 1);
+        assert!(snap["stats"]["latency"]["mail_status"]["p50_ms"].is_u64());
+
+        // Unfiltered: boot-wide counters, not the ring subset.
+        let snap = log.snapshot(1, 50, &EventFilter::default());
+        assert_eq!(snap["stats"]["total"], 3);
+        assert_eq!(snap["pagination"]["total"], 3);
     }
 }

@@ -288,6 +288,30 @@ fn mail_add(state: &AppState, account: &Arc<Account>, args: &Map<String, Value>)
             Err(e) => return ToolOut::Err(format!("record alias: {}", e)),
         }
     } else {
+        // Guard against typos recording an address whose mail never reaches
+        // this inbox (the wrong-account aliases from the old data): the
+        // domain must be one this account is configured for.
+        let allowed: Vec<String> = {
+            let mut set: Vec<String> = account
+                .inbox_addresses()
+                .iter()
+                .filter_map(|a| a.rsplit_once('@').map(|(_, d)| d.to_lowercase()))
+                .collect();
+            set.sort_unstable();
+            set.dedup();
+            set
+        };
+        let domain_ok = address_arg
+            .rsplit_once('@')
+            .map(|(_, d)| allowed.iter().any(|a| a.eq_ignore_ascii_case(d)))
+            .unwrap_or(false);
+        if !allowed.is_empty() && !domain_ok {
+            return ToolOut::Err(format!(
+                "address {} does not match this account's domains ({}); record it under the account whose inbox it forwards to",
+                address_arg,
+                allowed.join(", ")
+            ));
+        }
         let entry = AliasEntry {
             address: address_arg.clone(),
             tag: String::new(),

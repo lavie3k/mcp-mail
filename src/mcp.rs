@@ -19,7 +19,7 @@ use tokio_stream::StreamExt;
 use crate::aliases::AliasStore;
 use crate::config::Config;
 use crate::tools::{self, ToolOut};
-use crate::usage::{args_summary, b64_decode, LogEvent, UsageLog};
+use crate::usage::{args_summary, b64_decode, EventFilter, LogEvent, UsageLog};
 
 const SESSION_TTL: Duration = Duration::from_secs(24 * 3600);
 const SUPPORTED_PROTOCOLS: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
@@ -55,6 +55,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/ui/events", get(ui_events))
         .route("/ui/login", get(ui_login_get).post(ui_login_post))
         .route("/healthz", get(healthz))
+        .route("/favicon.ico", get(favicon))
+        .route("/favicon.svg", get(favicon))
         .layer(middleware::from_fn_with_state(state.clone(), auth_mw))
         .with_state(state)
 }
@@ -76,6 +78,21 @@ async fn healthz() -> Response {
     Response::builder()
         .status(StatusCode::OK)
         .body(Body::empty())
+        .unwrap()
+}
+
+/// Envelope on the dashboard palette, served at both paths so the <link> tag
+/// and legacy /favicon.ico probes hit it. Unauthenticated (browsers fetch it
+/// before login) and cacheable, so it stays out of the usage log.
+// r##: the SVG itself contains the "# of an r#"-string (stroke="#...").
+const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="6" fill="#0d1117"/><rect x="4" y="9" width="24" height="15" rx="2" fill="#238636"/><path d="M5 10.5l11 7.5 11-7.5" fill="none" stroke="#e6edf3" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+
+async fn favicon() -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "image/svg+xml")
+        .header(header::CACHE_CONTROL, "max-age=86400")
+        .body(Body::from(FAVICON_SVG))
         .unwrap()
 }
 
@@ -232,7 +249,8 @@ async fn auth_mw(
         .to_string();
     let ip = addr.ip().to_string();
 
-    if path == "/ui/login" || path == "/healthz" {
+    if path == "/ui/login" || path == "/healthz" || path == "/favicon.ico" || path == "/favicon.svg"
+    {
         return next.run(req).await;
     }
     let ok = if is_ui_path(&path) {
@@ -767,7 +785,7 @@ fn login_page(error: bool) -> Response {
         ""
     };
     let html = format!(
-        r#"<!doctype html><html lang="vi"><head><meta charset="utf-8"><title>mcp-mail — login</title>
+        r#"<!doctype html><html lang="vi"><head><meta charset="utf-8"><link rel="icon" type="image/svg+xml" href="/favicon.svg"><title>mcp-mail — login</title>
 <style>:root{{color-scheme:dark}}body{{margin:0;display:grid;place-items:center;height:100vh;font:14px/1.5 system-ui,sans-serif;background:#0d1117;color:#e6edf3}}
 .card{{background:#161b22;border:1px solid #30363d;border-radius:10px;padding:24px 28px;width:320px}}
 h1{{font-size:16px;margin:0 0 4px}}p{{color:#8b949e;font-size:12px;margin:0 0 14px}}
@@ -838,7 +856,11 @@ async fn ui_events(
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(50)
         .clamp(1, 200);
-    let mut snap = st.usage.snapshot(page, per);
+    let filter = EventFilter {
+        account: params.get("account").cloned().unwrap_or_default(),
+        tool: params.get("tool").cloned().unwrap_or_default(),
+    };
+    let mut snap = st.usage.snapshot(page, per, &filter);
     let accounts: Vec<Value> = st
         .cfg
         .accounts
@@ -866,6 +888,7 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <title>mcp-mail — monitor</title>
 <style>
 :root{color-scheme:dark}
@@ -884,9 +907,10 @@ h1 span{color:#58a6ff;font-weight:400}
 .acct{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:10px 12px}
 .acct b{color:#58a6ff}
 .acct .row{color:#8b949e;font-size:12px}
-.bar{display:flex;align-items:center;gap:12px;margin:10px 0 6px}
+.bar{display:flex;align-items:center;gap:12px;margin:10px 0 6px;flex-wrap:wrap}
 .bar button{background:#21262d;border:1px solid #30363d;color:#e6edf3;border-radius:6px;padding:4px 12px;cursor:pointer}
 .bar button:disabled{opacity:.4;cursor:default}
+.bar select{background:#21262d;border:1px solid #30363d;color:#e6edf3;border-radius:6px;padding:4px 6px;font:inherit;font-size:12px}
 .bar .hint{color:#8b949e;font-size:12px}
 table{width:100%;border-collapse:collapse;font-size:12.5px}
 th,td{padding:6px 8px;border-bottom:1px solid #21262d;text-align:left;vertical-align:top}
@@ -911,6 +935,8 @@ td code{background:#161b22;padding:1px 5px;border-radius:4px;font-size:11px}
 <div class="bar">
   <button id="btn" onclick="toggle()">pause</button>
   <button onclick="refresh()">refresh</button>
+  <select id="facct" onchange="fchange()" title="Lọc theo account"></select>
+  <select id="ftool" onchange="fchange()" title="Lọc theo tool"></select>
   <button id="prev" onclick="page(-1)">&#8592; prev</button>
   <span class="hint" id="pager">page 1</span>
   <button id="next" onclick="page(1)">next &#8594;</button>
@@ -924,19 +950,41 @@ td code{background:#161b22;padding:1px 5px;border-radius:4px;font-size:11px}
 let auto = true;
 let curPage = 1;
 const PER = 50;
+let fAcct = '', fTool = '';
+const toolOpts = new Set();
 function page(d){curPage=Math.max(1,curPage+d);refresh()}
+function fchange(){fAcct=document.getElementById('facct').value;fTool=document.getElementById('ftool').value;curPage=1;refresh()}
 function esc(s){const d=document.createElement('div');d.textContent=s??'';return d.innerHTML}
 function fmt(v){return v==null?'':String(v)}
 async function refresh(){
   try{
-    const d = await (await fetch('/ui/events?page='+curPage+'&per='+PER)).json();
+    let qs = '?page='+curPage+'&per='+PER;
+    if(fAcct) qs += '&account='+encodeURIComponent(fAcct);
+    if(fTool) qs += '&tool='+encodeURIComponent(fTool);
+    const d = await (await fetch('/ui/events'+qs)).json();
     document.getElementById('ver').textContent = 'v'+d.server.version;
-    document.getElementById('sub').textContent = 'uptime '+d.server.uptime_seconds+'s · updated '+d.server.now;
+    document.getElementById('sub').textContent = 'uptime '+d.server.uptime_seconds+'s · updated '+d.server.now
+      + ((fAcct||fTool)?' · lọc: '+(fAcct||'—')+'/'+(fTool||'—'):'');
     document.getElementById('total').textContent = d.stats.total;
     document.getElementById('okcount').textContent = d.stats.total - d.stats.errors;
     document.getElementById('errcount').textContent = d.stats.errors;
     document.getElementById('uptime').textContent = Math.floor(d.server.uptime_seconds/60)+'m';
-    const per = Object.entries(d.stats.per_tool||{}).map(([k,v])=>k+' '+v).join(' · ');
+    const per = Object.entries(d.stats.per_tool||{}).map(([k,v])=>{
+      const lat = (d.stats.latency||{})[k];
+      return k+' '+v+(lat?(' · p50 '+lat.p50_ms+'ms · p95 '+lat.p95_ms+'ms'):'');
+    }).join(' · ');
+    const sa = document.getElementById('facct');
+    const names = (d.accounts||[]).map(a=>a.name);
+    if (sa.options.length !== names.length+1) {
+      sa.innerHTML = '<option value="">mọi account</option>'+names.map(n=>'<option value="'+esc(n)+'">'+esc(n)+'</option>').join('');
+      sa.value = fAcct;
+    }
+    Object.keys(d.stats.per_tool||{}).forEach(k=>toolOpts.add(k));
+    const st = document.getElementById('ftool');
+    if (st.options.length !== toolOpts.size+1) {
+      st.innerHTML = '<option value="">mọi tool</option>'+[...toolOpts].sort().map(n=>'<option value="'+esc(n)+'">'+esc(n)+'</option>').join('');
+    }
+    st.value = fTool;
     document.getElementById('accts').innerHTML = (d.accounts||[]).map(a=>`
       <div class="acct"><b>${esc(a.platform)} <span style="color:#8b949e">(${esc(a.name)})</span></b>
       <div class="row">${esc(a.usage)}</div>

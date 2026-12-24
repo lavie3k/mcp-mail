@@ -209,11 +209,7 @@ async fn wire_contract_dashboard_and_persistence() {
     // --- mail_add mints sequential tag 1 and persists through the store
     let (_, body) = rpc(&app, &sid, r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mail_add","arguments":{"account":"demo","label":"ci"}}}"#).await;
     let v: Value = serde_json::from_str(&body).unwrap();
-    assert!(
-        !v["result"]["isError"].is_boolean() && v["result"]["isError"].is_null(),
-        "{}",
-        body
-    );
+    assert!(v["result"]["isError"].is_null(), "{}", body);
     let payload: Value =
         serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(payload["tag"], "1");
@@ -224,6 +220,17 @@ async fn wire_contract_dashboard_and_persistence() {
     let payload: Value =
         serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(payload["tag"], "2");
+    // Recording a foreign-domain address is rejected; one on an account
+    // domain is accepted.
+    let (_, body) = rpc(&app, &sid, r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"mail_add","arguments":{"account":"demo","address":"x@wrong.tld"}}}"#).await;
+    assert!(
+        body.contains("does not match this account's domains"),
+        "{}",
+        body
+    );
+    let (_, body) = rpc(&app, &sid, r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"mail_add","arguments":{"account":"demo","address":"news@example.test"}}}"#).await;
+    assert!(body.contains("news@example.test"), "{}", body);
+    assert!(!body.contains("does not match"), "{}", body);
 
     // --- validation paths that never touch IMAP
     let (_, body) = rpc(&app, &sid, r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"mail_wait","arguments":{"account":"demo"}}}"#).await;
@@ -330,6 +337,72 @@ async fn wire_contract_dashboard_and_persistence() {
     assert!(feed["events"].as_array().unwrap().len() >= 5);
     assert_eq!(feed["accounts"][0]["platform"], "Demo");
     assert!(feed["pagination"]["total"].as_u64().unwrap() >= 5);
+    assert!(feed["stats"]["latency"]["mail_add"]["p50_ms"].is_u64());
+
+    // --- account/tool filters: only matching events, aggregates follow
+    let resp = app
+        .clone()
+        .oneshot(req(
+            "GET",
+            "/ui/events?account=demo&per=50",
+            None,
+            Some(&cookie),
+            None,
+        ))
+        .await
+        .unwrap();
+    let feed: Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert!(!feed["events"].as_array().unwrap().is_empty());
+    assert!(feed["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| e["account"] == "demo"));
+    let resp = app
+        .clone()
+        .oneshot(req(
+            "GET",
+            "/ui/events?tool=mail_guide&per=50",
+            None,
+            Some(&cookie),
+            None,
+        ))
+        .await
+        .unwrap();
+    let feed: Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert!(feed["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| e["tool"] == "mail_guide"));
+
+    // --- favicon: public, cacheable SVG at both probe paths
+    for path in ["/favicon.ico", "/favicon.svg"] {
+        let resp = app
+            .clone()
+            .oneshot(req("GET", path, None, None, None))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .as_bytes()
+            .starts_with(b"image/svg+xml"));
+        let body = body_string(resp).await;
+        assert!(body.contains("<svg") && body.contains("viewBox=\"0 0 32 32\""));
+    }
+
+    // --- both pages link the icon in <head>
+    let resp = app
+        .clone()
+        .oneshot(req("GET", "/ui/login", None, None, None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(body.contains(r#"<link rel="icon" type="image/svg+xml" href="/favicon.svg">"#));
 
     // --- usage persistence: per-day JSONL under <data>/logs
     let logs = data.join("logs");

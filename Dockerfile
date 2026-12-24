@@ -1,4 +1,6 @@
-# syntax=docker/dockerfile:1
+# No `# syntax=` directive: Docker 27's bundled BuildKit frontend already
+# supports RUN --mount=type=cache, and pulling docker/dockerfile:1 breaks
+# offline builds.
 
 FROM rust:1-slim-bookworm AS build
 RUN apt-get update \
